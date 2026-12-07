@@ -226,3 +226,7 @@ data/audit.db
 # Local databases (contain employee data)
 data/hr.db
 data/app.db
+
+# evaluation outputs
+evals/outputs/
+evals/reports/

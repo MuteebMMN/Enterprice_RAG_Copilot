@@ -49,12 +49,13 @@ def get_embedding_dimension(model_name: str | None = None) -> int:
 def get_embeddings():
     global _embeddings
     if _embeddings is None:
-        if not settings.openai_api_key:
-            raise RuntimeError("OPENAI_API_KEY is missing")
-        _embeddings = OpenAIEmbeddings(
-            model=settings.embedding_model,
-            api_key=settings.openai_api_key,
-        )
+        if settings.embedding_model.startswith("text-embedding"):
+            if not settings.openai_api_key:
+                raise RuntimeError("OPENAI_API_KEY is missing")
+            _embeddings = OpenAIEmbeddings(model=settings.embedding_model, api_key=settings.openai_api_key)
+        else:
+            from langchain_huggingface import HuggingFaceEmbeddings  # local model, no API key or credits
+            _embeddings = HuggingFaceEmbeddings(model_name=settings.embedding_model)
     return _embeddings
 
 
@@ -119,9 +120,9 @@ def visible_levels(role: str) -> list[str]:
     return ["all", "hr"] if role in ("hr", "admin") else ["all"]
 
 
-def get_retriever(role: str = "employee"):
+def get_retriever(role: str = "employee", k: int | None = None):
     return get_vectorstore().as_retriever(
-        search_kwargs={"k": settings.top_k, "filter": {"visibility": {"$in": visible_levels(role)}}}
+        search_kwargs={"k": k or settings.top_k, "filter": {"visibility": {"$in": visible_levels(role)}}}
     )
 
 

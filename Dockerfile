@@ -15,6 +15,11 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install -r requirements.txt
 
+# Bake the reranker model into the image so the first request doesn't download it
+ENV HF_HOME=/opt/hf_cache
+RUN python -c "from sentence_transformers import CrossEncoder, SentenceTransformer; CrossEncoder('cross-encoder/ms-marco-MiniLM-L-6-v2'); SentenceTransformer('sentence-transformers/all-MiniLM-L6-v2')" \
+    && chmod -R a+rX /opt/hf_cache
+
 COPY app ./app
 COPY scripts ./scripts
 COPY templates ./templates

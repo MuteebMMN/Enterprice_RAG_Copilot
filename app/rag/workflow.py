@@ -6,10 +6,10 @@ from langchain_tavily import TavilySearch
 from langgraph.graph import StateGraph, START, END
 from app.core.config import get_settings
 from app.core.deps import CurrentUser
-from app.rag.state import AgentState, RouteDecision, EvidenceGrade, PersonalNeeds
+from app.rag.state import AgentState, EvidenceGrade, KBAnswer
 from app.rag.personal import fetch_my_data
 from app.rag import guardrails as gr
-from app.rag.vectorstore import get_retriever
+from app.rag.vectorstore import get_retriever, get_vectorstore
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -20,13 +20,27 @@ _web_search = None
 def llm():
     global _llm
     if _llm is None:
-        if not settings.openai_api_key:
-            raise RuntimeError("OPENAI_API_KEY is missing")
-        _llm = ChatOpenAI(
-            model=settings.openai_model,
-            temperature=0,
-            api_key=settings.openai_api_key,
-        )
+        if settings.groq_api_key:
+            from langchain_groq import ChatGroq
+            # reasoning_effort=low: gpt-oss "thinks" before answering, which costs seconds we don't need here
+            _llm = ChatGroq(
+                model=settings.groq_model,
+                temperature=0,
+                api_key=settings.groq_api_key,
+                reasoning_effort="low",
+                timeout=20,
+                max_retries=1,
+            )
+        else:
+            if not settings.openai_api_key:
+                raise RuntimeError("Set GROQ_API_KEY or OPENAI_API_KEY")
+            _llm = ChatOpenAI(
+                model=settings.openai_model,
+                temperature=0,
+                api_key=settings.openai_api_key,
+                timeout=20,
+                max_retries=1,
+            )
     return _llm
 
 def web_search_tool():
@@ -50,16 +64,23 @@ def input_guardrail(state: AgentState):
     user = CurrentUser(**state["user"])
     result = gr.check_input_deterministic(state["question"], user)
     if result.allowed:
-        result = gr.classify_input(state["question"], result.weak_names, llm())
+        result = gr.classify_request(state["question"], result.weak_names, llm())
     if not result.allowed:
         return {
             "guardrail": {"action": "block", "reason": result.reason, "message": result.message},
             "trace": add_trace(state, f"Input guardrail → BLOCKED ({result.reason})"),
         }
-    return {"guardrail": {"action": "allow", "reason": "", "message": ""}, "trace": add_trace(state, "Input guardrail → PASSED")}
+    return {
+        "guardrail": {"action": "allow", "reason": "", "message": ""},
+        "source_used": result.route,
+        "personal_needs": result.needs,
+        "trace": [*state.get("trace", []), "Input guardrail → PASSED", f"Router → {result.route.upper()}"],
+    }
 
-def route_after_guardrail(state: AgentState) -> Literal["route_question", "guardrail_blocked"]:
-    return "guardrail_blocked" if state["guardrail"]["action"] == "block" else "route_question"
+def route_after_guardrail(state: AgentState) -> Literal["retrieve_kb", "direct_answer", "fetch_personal", "guardrail_blocked"]:
+    if state["guardrail"]["action"] == "block":
+        return "guardrail_blocked"
+    return {"kb": "retrieve_kb", "personal": "fetch_personal"}.get(state["source_used"], "direct_answer")
 
 def guardrail_blocked(state: AgentState):
     # Fixed text only: no LLM, no retrieval, no web search ever sees a blocked question.
@@ -77,37 +98,17 @@ def output_guardrail(state: AgentState):
         "trace": add_trace(state, f"Output guardrail → REPLACED ({result.reason})"),
     }
 
-def route_question(state: AgentState):
-    router = llm().with_structured_output(RouteDecision, method="json_mode")
-    decision = router.invoke(f"""
-You route messages for a company knowledge assistant. Its private knowledge base holds
-company documents, IT policies and handbooks, and uploaded files such as CVs and company profiles.
-Use direct ONLY for plain greetings, thanks, or small talk with no information request
-(e.g. "hi", "thanks", "how are you").
-Use personal when the person asks about THEIR OWN employment data: their leave or holiday
-balance, their salary or pay, their job title, department, manager or hire date
-(e.g. "how many leave days do I have left?", "what is my salary?").
-Use kb for EVERYTHING else, including questions about other people, companies, policies,
-products, or any factual question.
-When unsure between kb and personal, choose kb.
-Question: {state['question']}
-Return valid JSON like {{"route":"kb"}}.
-""")
-    return {"source_used": decision.route, "trace": add_trace(state, f"Router → {decision.route.upper()}")}
-
-def route_after_router(state: AgentState) -> Literal["retrieve_kb", "direct_answer", "fetch_personal"]:
-    return {"kb": "retrieve_kb", "personal": "fetch_personal"}.get(state["source_used"], "direct_answer")
+_reranker = None
+def reranker():
+    global _reranker
+    if _reranker is None:
+        from sentence_transformers import CrossEncoder  # lazy: avoids loading torch at startup
+        _reranker = CrossEncoder(settings.rerank_model)
+    return _reranker
 
 def fetch_personal(state: AgentState):
-    # The LLM only picks WHICH categories of the asker's own data; the id always comes from the login.
-    chooser = llm().with_structured_output(PersonalNeeds, method="json_mode")
-    needs = chooser.invoke(f"""
-Which categories of the asker's own HR data does this question need?
-Categories: "profile" (job title, department, manager, hire date), "leave" (leave/holiday balance),
-"salary" (pay). Only include "salary" if the question is explicitly about pay or salary.
-Question: {state['question']}
-Return valid JSON like {{"needs":["leave"]}}.
-""").needs or ["profile"]
+    # The triage call already chose WHICH categories of the asker's own data; the id always comes from the login.
+    needs = state.get("personal_needs") or ["profile"]
     user = CurrentUser(**state["user"])
     data = fetch_my_data(user, needs)
     return {
@@ -133,23 +134,35 @@ The asker's own HR data:
     }
 
 def retrieve_kb(state: AgentState):
-    docs = get_retriever(state["user"]["role"]).invoke(state["current_query"])
+    docs = get_retriever(state["user"]["role"], k=settings.retrieve_k).invoke(state["current_query"])
     return {"kb_docs": docs, "trace": add_trace(state, f"Private KB retrieval → {len(docs)} chunks")}
 
-def grade_kb(state: AgentState):
-    grader = llm().with_structured_output(EvidenceGrade, method="json_mode")
-    context = "\n\n".join(f"Source: {Path(d.metadata.get('source','unknown')).name}\n{d.page_content}" for d in state["kb_docs"])
-    grade = grader.invoke(f"""
-You grade evidence for an enterprise IT support assistant.
-Question: {state['question']}
-Private company KB evidence:\n{context}
-Return good only if the evidence is sufficient to answer confidently and specifically.
-Otherwise return weak. JSON: {{"grade":"good"}} or {{"grade":"weak"}}.
-""")
-    return {"kb_grade": grade.grade, "trace": add_trace(state, f"KB evidence grade → {grade.grade.upper()}")}
+def rerank_kb(state: AgentState):
+    docs = state["kb_docs"]
+    if not docs:
+        return {"rerank_scores": [], "kb_grade": "weak", "trace": add_trace(state, "Reranker → no chunks, going to web")}
 
-def after_kb(state: AgentState) -> Literal["generate_from_kb", "search_web"]:
-    return "generate_from_kb" if state["kb_grade"] == "good" else "search_web"
+    query = state["current_query"]
+    scores = reranker().predict([(query, d.page_content) for d in docs])
+
+    ranked = sorted(zip(scores, docs), key=lambda x: x[0], reverse=True)[:settings.rerank_k]
+    top_scores = [round(float(s), 4) for s, _ in ranked]
+    top_docs = [d for _, d in ranked]
+    off_topic = top_scores[0] < settings.rerank_weak_score
+
+    return {
+        "kb_docs": top_docs,
+        "rerank_scores": top_scores,
+        "kb_grade": "weak" if off_topic else "",
+        "trace": add_trace(state, f"Reranker → kept top {len(top_docs)} chunks (scores: {top_scores})"
+                                  + (" → clearly off-topic, going to web" if off_topic else "")),
+    }
+
+def route_after_rerank(state: AgentState) -> Literal["generate_from_kb", "search_web"]:
+    return "search_web" if state["kb_grade"] == "weak" else "generate_from_kb"
+
+def after_kb(state: AgentState) -> Literal["output_guardrail", "search_web"]:
+    return "output_guardrail" if state["kb_grade"] == "good" else "search_web"
 
 def search_web(state: AgentState):
     result = web_search_tool().invoke({"query": state["current_query"]})
@@ -173,9 +186,12 @@ def search_web(state: AgentState):
 def grade_web(state: AgentState):
     grader = llm().with_structured_output(EvidenceGrade, method="json_mode")
     grade = grader.invoke(f"""
+Our company: {settings.company_profile}
 Question: {state['question']}
 Web evidence:\n{state['web_results']}
 Return good if the evidence is sufficient and directly relevant; otherwise weak.
+If the question is about OUR company and the evidence is about a different organisation that merely has a
+similar or identical name (different industry, country or products), return weak.
 Return valid JSON like {{"grade":"good"}}.
 """)
     return {"web_grade": grade.grade, "trace": add_trace(state, f"Web evidence grade → {grade.grade.upper()}")}
@@ -200,13 +216,26 @@ Question: {state['question']}
     }
 
 def generate_from_kb(state: AgentState):
+    # Answer-or-abstain in ONE call: the model also says whether the KB text really contains the answer.
+    # A reranker score only measures topical relevance, so it cannot make this decision.
     context = "\n\n".join(f"[Source: {Path(d.metadata.get('source','unknown')).name}]\n{d.page_content}" for d in state["kb_docs"])
-    answer = llm().invoke(f"""
+    result = llm().with_structured_output(KBAnswer, method="json_mode").invoke(f"""
 You are an enterprise IT support copilot. Answer ONLY from the private company KB below.
-Be concise, actionable, and safe. If steps are present, present them clearly.
-Do not invent policy details. {gr.PRIVACY_RULE} Mention that the answer is based on the company's private knowledge base.
-Question: {state['question']}\n\nPrivate KB:\n{context}
-""").content
+Set "answerable" to true ONLY if the KB text explicitly contains the information the question asks for.
+If the KB has only related but different information (for example a Q2 figure when Q3 is asked, or a
+policy for another topic), or nothing relevant, set "answerable" to false and "answer" to "".
+When answerable, "answer" must be concise, actionable and safe: at most about 120 words unless numbered
+steps are required; present steps clearly. Do not invent policy details. Do not start with phrases like
+"Based on the knowledge base": the sources are shown to the user separately. {gr.PRIVACY_RULE}
+Question: {state['question']}
+
+Private KB:
+{context}
+
+Return valid JSON like {{"answerable": true, "answer": "..."}} or {{"answerable": false, "answer": ""}}.
+""")
+    if not result.answerable or not result.answer.strip():
+        return {"kb_grade": "weak", "trace": add_trace(state, "KB answerability → ABSTAIN (retrieved text does not contain the answer)")}
     citations = []
     seen = set()
     for d in state["kb_docs"]:
@@ -214,12 +243,15 @@ Question: {state['question']}\n\nPrivate KB:\n{context}
         if name not in seen:
             seen.add(name)
             citations.append({"title": name, "url": "", "type": "private_kb"})
-    return {"answer": answer, "source_used": "private_kb", "citations": citations, "trace": add_trace(state, "Answer generation → PRIVATE KB")}
+    return {
+        "answer": result.answer, "kb_grade": "good", "source_used": "private_kb", "citations": citations,
+        "trace": [*state.get("trace", []), "KB answerability → ANSWERABLE", "Answer generation → PRIVATE KB"],
+    }
 
 def generate_from_web(state: AgentState):
-    answer = llm().invoke(f"""
+    answer = llm().bind(max_tokens=400).invoke(f"""
 You are an enterprise IT support copilot. The private company KB was insufficient.
-Answer ONLY from the web evidence below. {gr.PRIVACY_RULE} Clearly say this is external web information and may need IT validation before changing company-managed systems.
+Answer ONLY from the web evidence below. Keep it under about 120 words. {gr.PRIVACY_RULE} Clearly say this is external web information and may need IT validation before changing company-managed systems.
 Question: {state['question']}\n\nWeb evidence:\n{state['web_results']}
 """).content
     return {"answer": answer, "source_used": "web_search", "trace": add_trace(state, "Answer generation → WEB SEARCH")}
@@ -239,15 +271,14 @@ def insufficient(state: AgentState):
 def build_graph():
     graph = StateGraph(AgentState)
     for name, fn in {
-        "route_question": route_question,
         "retrieve_kb": retrieve_kb,
-        "grade_kb": grade_kb,
         "search_web": search_web,
         "grade_web": grade_web,
         "rewrite_query": rewrite_query,
         "generate_from_kb": generate_from_kb,
         "generate_from_web": generate_from_web,
         "direct_answer": direct_answer,
+        "rerank_kb": rerank_kb,
         "input_guardrail": input_guardrail,
         "guardrail_blocked": guardrail_blocked,
         "output_guardrail": output_guardrail,
@@ -259,25 +290,25 @@ def build_graph():
 
     graph.add_edge(START, "input_guardrail")
     graph.add_conditional_edges("input_guardrail", route_after_guardrail, {
-        "route_question": "route_question", "guardrail_blocked": "guardrail_blocked"
+        "retrieve_kb": "retrieve_kb", "direct_answer": "direct_answer",
+        "fetch_personal": "fetch_personal", "guardrail_blocked": "guardrail_blocked",
     })
     graph.add_edge("guardrail_blocked", END)
     graph.add_edge("output_guardrail", END)
-    graph.add_conditional_edges("route_question", route_after_router, {
-        "retrieve_kb": "retrieve_kb", "direct_answer": "direct_answer", "fetch_personal": "fetch_personal"
-    })
     graph.add_edge("fetch_personal", "generate_personal")
     graph.add_edge("generate_personal", "output_guardrail")
-    graph.add_edge("retrieve_kb", "grade_kb")
-    graph.add_conditional_edges("grade_kb", after_kb, {
+    graph.add_edge("retrieve_kb", "rerank_kb")
+    graph.add_conditional_edges("rerank_kb", route_after_rerank, {
         "generate_from_kb": "generate_from_kb", "search_web": "search_web"
+    })
+    graph.add_conditional_edges("generate_from_kb", after_kb, {
+        "output_guardrail": "output_guardrail", "search_web": "search_web"
     })
     graph.add_edge("search_web", "grade_web")
     graph.add_conditional_edges("grade_web", after_web, {
         "generate_from_web": "generate_from_web", "rewrite_query": "rewrite_query", "insufficient": "insufficient"
     })
     graph.add_edge("rewrite_query", "retrieve_kb")
-    graph.add_edge("generate_from_kb", "output_guardrail")
     graph.add_edge("generate_from_web", "output_guardrail")
     graph.add_edge("direct_answer", "output_guardrail")
     graph.add_edge("insufficient", END)
@@ -292,6 +323,7 @@ def ask(question: str, user: CurrentUser):
         "kb_docs": [],
         "web_results": "",
         "kb_grade": "",
+        "rerank_scores": [],
         "web_grade": "",
         "answer": "",
         "source_used": "",
@@ -300,6 +332,23 @@ def ask(question: str, user: CurrentUser):
         "citations": [],
         "user": user.model_dump(),
         "personal_data": {},
+        "personal_needs": [],
         "guardrail": {"action": "allow", "reason": "", "message": ""},
     }
-    return agent_graph.invoke(initial)
+    return agent_graph.invoke(initial, config={
+        "run_name": "enterprise_rag_chat",
+        "tags": [user.role, settings.app_env],
+        "metadata": {"user_id": user.id, "role": user.role},
+    })
+
+
+def warm_up():
+    """Pay the one-time costs (TLS to OpenAI, Pinecone handshake, reranker load) at boot, not on the first user request."""
+    from langsmith import tracing_context
+    from app.db.hr import get_hr_repo
+    get_hr_repo().list_employee_names()
+    gr._employee_index()
+    with tracing_context(enabled=False):  # keep warm-up calls out of LangSmith
+        llm().invoke("ping")
+        get_retriever("employee", k=settings.retrieve_k).invoke("warm up")  # embeddings client + Pinecone connection
+        reranker().predict([("warm up", "warm up")])

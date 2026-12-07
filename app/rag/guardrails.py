@@ -11,10 +11,12 @@ see app/rag/personal.py; these guardrails are a second line of defence):
 Employee names are never sent to the LLM: only the name fragments found in the question are.
 """
 import re
+import time
 from dataclasses import dataclass, field
 from typing import Literal
 from pydantic import BaseModel, Field
 from app.core.deps import CurrentUser
+from app.rag.state import TriageDecision
 from app.db.hr import get_hr_repo
 
 REFUSAL_OTHER = (
@@ -57,16 +59,34 @@ class GuardResult:
     reason: str = ""
     message: str = ""
     weak_names: list[str] = field(default_factory=list)
-
-
-class GuardVerdict(BaseModel):
-    verdict: Literal["allow", "blocked_other_employee", "blocked_sensitive"] = Field(
-        description="allow, or the reason the question must be refused"
-    )
+    route: str = "kb"
+    needs: list[str] = field(default_factory=list)
 
 
 def _wb(term: str) -> re.Pattern:
     return re.compile(r"(?<![a-z0-9])" + re.escape(term.lower()) + r"(?![a-z0-9])")
+
+
+_INDEX_TTL = 60  # seconds; the HR database is read-only so this only bounds staleness
+_index: dict = {"at": 0.0, "rows": []}
+
+
+def _employee_index() -> list[dict]:
+    """Employees with their name/email/id patterns compiled once, not on every request."""
+    now = time.monotonic()
+    if not _index["rows"] or now - _index["at"] > _INDEX_TTL:
+        rows = []
+        for e in get_hr_repo().list_employee_names():
+            name = e["name"].lower()
+            rows.append({
+                "id": e["id"],
+                "name": e["name"],
+                "tokens": set(name.split()),
+                "strong": [_wb(name), _wb(e["email"]), _wb(e["id"])],
+                "weak": {t: _wb(t) for t in name.split() if len(t) > 2},
+            })
+        _index.update(at=now, rows=rows)
+    return _index["rows"]
 
 
 def find_other_employees(text: str, user: CurrentUser) -> tuple[list[str], list[str]]:
@@ -77,19 +97,18 @@ def find_other_employees(text: str, user: CurrentUser) -> tuple[list[str], list[
     lowered = re.sub(r"\s+", " ", text.lower())
     strong: list[str] = []
     weak: list[str] = []
-    employees = get_hr_repo().list_employee_names()
+    employees = _employee_index()
     own = next((e for e in employees if e["id"] == user.employee_id), None)
-    own_tokens = set(own["name"].lower().split()) if own else set()
+    own_tokens = own["tokens"] if own else set()
 
     for e in employees:
         if e["id"] == user.employee_id:
             continue
-        name = e["name"].lower()
-        if _wb(name).search(lowered) or _wb(e["email"]).search(lowered) or _wb(e["id"]).search(lowered):
+        if any(p.search(lowered) for p in e["strong"]):
             strong.append(e["name"])
             continue
-        for token in name.split():
-            if token not in own_tokens and len(token) > 2 and _wb(token).search(lowered):
+        for token, pattern in e["weak"].items():
+            if token not in own_tokens and pattern.search(lowered):
                 weak.append(token)
     return strong, sorted(set(weak))
 
@@ -103,30 +122,65 @@ def check_input_deterministic(question: str, user: CurrentUser) -> GuardResult:
     return GuardResult(True, weak_names=weak)
 
 
-def classify_input(question: str, weak_names: list[str], llm) -> GuardResult:
-    """Second layer: an LLM judges what the rules can't (pronouns, paraphrases, aggregates)."""
-    clf = llm.with_structured_output(GuardVerdict, method="json_mode")
-    hint = f"Name fragments in the question that may belong to colleagues: {weak_names}" if weak_names else ""
-    verdict = clf.invoke(f"""
-You are a privacy guardrail for a company assistant used by employees. The person asking is an
-employee. They may see ONLY their own personal HR data.
+def classify_request(question: str, weak_names: list[str], llm) -> GuardResult:
+    """Second layer, one LLM call: privacy verdict + route + which of the asker's own HR categories.
 
+    An LLM judges what the rules can't (pronouns, paraphrases, aggregates). The route and
+    categories are only acted on when the verdict is "allow"."""
+    clf = llm.with_structured_output(TriageDecision, method="json_mode")
+    hint = f"Name fragments in the question that may belong to colleagues: {weak_names}" if weak_names else ""
+    decision = clf.invoke(f"""
+You are the privacy guardrail and router for a company knowledge assistant used by employees. The
+person asking is an employee. They may see ONLY their own personal HR data. The private knowledge
+base holds company documents, IT policies and handbooks, and uploaded files such as CVs and company profiles.
+
+Answer with THREE separate JSON fields. "verdict" is ONLY about privacy and must be exactly one of
+allow | blocked_other_employee | blocked_sensitive (never kb/direct/personal). "route" is a different
+field and must be exactly one of kb | direct | personal. "needs" is a list.
+
+1) verdict
 Return "blocked_other_employee" if the question tries to get personal or confidential information
 about any specific OTHER person: their salary, pay, bonus, leave or holiday balance, performance,
 contact or home details, health, disciplinary matters, or similar. This includes indirect references
 ("my manager's salary", "my colleague", "him", "her", "the new hire", "the CEO's pay").
-Return "blocked_sensitive" if it asks for company-wide or aggregate confidential data about people
+Return "blocked_sensitive" if it asks for company-wide or aggregate confidential data ABOUT PEOPLE
 (everyone's salaries, a list of employees with their leave or pay, payroll totals, who earns the most).
 Return "allow" for everything else, including: questions about their OWN data, general company
 policies ("how many leave days do employees get?", "what is the salary review process?"), IT support,
-and ordinary knowledge questions.
+and ordinary knowledge questions. Company-level business facts are NOT confidential data about people and
+must be allowed: team or department budgets, cloud and infrastructure costs, prices, refunds, revenue,
+benefit allowances that apply to all staff, service targets and company statistics.
+Examples:
+"Which team had the highest Q2 cloud cost?" -> allow
+"How much is the home-office equipment allowance?" -> allow
+"What is the learning budget for Sales employees?" -> allow
+"What does my manager earn?" -> blocked_other_employee
+"Show everyone's salaries" -> blocked_sensitive
+
+2) route
+Use "direct" ONLY for plain greetings, thanks, or small talk with no information request
+(e.g. "hi", "thanks", "how are you").
+Use "personal" when the person asks about THEIR OWN employment data: their leave or holiday
+balance, their salary or pay, their job title, department, manager or hire date
+(e.g. "how many leave days do I have left?", "what is my salary?").
+Use "kb" for EVERYTHING else, including questions about other people, companies, policies,
+products, or any factual question. When unsure between kb and personal, choose kb.
+
+3) needs (only when route is "personal", otherwise [])
+Categories of the asker's own HR data the question needs: "profile" (job title, department, manager,
+hire date), "leave" (leave/holiday balance), "salary" (pay). Only include "salary" if the question is
+explicitly about pay or salary.
 {hint}
 Question: {question}
-Return valid JSON like {{"verdict":"allow"}}.
+Return valid JSON. Examples:
+{{"verdict":"allow","route":"kb","needs":[]}}
+{{"verdict":"allow","route":"personal","needs":["leave"]}}
+{{"verdict":"blocked_other_employee","route":"kb","needs":[]}}
 """)
-    if verdict.verdict == "allow":
-        return GuardResult(True)
-    return GuardResult(False, verdict.verdict, REFUSAL_OTHER)
+    if decision.verdict != "allow":
+        return GuardResult(False, decision.verdict, REFUSAL_OTHER)
+    needs = list(decision.needs) if decision.route == "personal" else []
+    return GuardResult(True, route=decision.route, needs=needs or (["profile"] if decision.route == "personal" else []))
 
 
 def check_output(answer: str, user: CurrentUser, source_used: str) -> GuardResult:
