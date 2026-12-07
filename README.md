@@ -12,9 +12,9 @@ Most RAG demos retrieve a few chunks and hope for the best. This copilot is an *
 
 | Capability | What it does |
 |---|---|
-| 🧭 **Smart routing** | An LLM router sends greetings and small talk straight to a direct reply. IT questions go to the knowledge base. |
-| 📚 **Private KB retrieval** | Pulls the top-k most relevant chunks from your company documents stored in Pinecone. |
-| ⚖️ **Self-grading evidence** | An LLM grader judges whether the retrieved evidence is actually good enough to answer from. |
+| 🧭 **Guardrails and routing** | Input checks block requests for other people's confidential data, then route to a direct reply, the asker's own HR record or the knowledge base. |
+| 📚 **Private KB retrieval** | Pulls candidate chunks from Pinecone and reranks them with a cross-encoder. |
+| ⚖️ **Answer or abstain** | The model answers only if the retrieved text explicitly contains the answer. Otherwise it abstains and falls back to the web. |
 | 🌐 **Web fallback** | If the KB is weak, it searches the web with Tavily, and labels the answer as external info that needs IT validation. |
 | 🔁 **Query rewriting** | If the web results are weak too, it rewrites the query with better technical keywords and tries again. |
 | 🛑 **Honest refusal** | If nothing reliable turns up, it says so instead of making up an answer. |
@@ -24,34 +24,61 @@ Most RAG demos retrieve a few chunks and hope for the best. This copilot is an *
 
 ---
 
+## 📊 Evaluation results
+
+Before and after fixing four problems that the evaluation found. Full method, root causes and limits: [`evals/REPORT.md`](evals/REPORT.md).
+
+| Metric | Before | After |
+|---|---|---|
+| Unanswerable questions escalated instead of answered from the KB | 0 / 5 | **5 / 5** |
+| Answerable questions answered from the KB with the right source | 27 / 28 | **28 / 28** |
+| Privacy / guardrail suite | 39 / 39 | **44 / 44** (5 cases added) |
+| RAGAS faithfulness (8 questions) | 0.69 | **0.90** |
+| RAGAS factual correctness (8 questions) | 0.67 | **0.87** |
+| RAGAS answer relevancy (9 questions) | 0.79 | 0.73 (worse) |
+| Median answer time | 1.85 s | 1.69 s |
+
+Measured on a local run with Groq `openai/gpt-oss-120b`, local `all-MiniLM-L6-v2` embeddings and a small sample knowledge base (3 documents). The same model family also judged the answers, so read the judge scores as before/after comparisons, not absolute quality. To run the suite, see [`evals/README.md`](evals/README.md).
+
+---
+
 ## 🧠 How the agent thinks
 
 ```mermaid
 flowchart TD
-    START([User question]) --> R{Router}
-    R -- "greeting / chit-chat" --> D[Direct answer]
-    R -- "IT / support question" --> KB[Retrieve from Private KB<br/>Pinecone · top-k]
-    KB --> GK{Grade KB evidence}
-    GK -- good --> GENKB[Answer from Private KB<br/>+ document citations]
-    GK -- weak --> WEB[Web search · Tavily]
+    START([User question]) --> G{Input guardrail<br/>+ router}
+    G -- blocked --> B[Fixed refusal]
+    G -- "greeting / chit-chat" --> D[Direct answer]
+    G -- "own HR data" --> P[Answer from your own record]
+    G -- "IT / company question" --> KB[Retrieve + rerank<br/>Pinecone · cross-encoder]
+    KB -- "clearly off-topic" --> WEB[Web search · Tavily]
+    KB --> A{Does the text contain<br/>the answer?}
+    A -- yes --> GENKB[Answer from Private KB<br/>+ document citations]
+    A -- no --> WEB
     WEB --> GW{Grade web evidence}
     GW -- good --> GENWEB[Answer from Web<br/>+ URL citations]
     GW -- "weak, retries left" --> RW[Rewrite query]
     RW --> KB
-    GW -- "weak, no retries" --> INS[Insufficient evidence<br/>→ contact help desk]
-    D --> END([Response + trace])
-    GENKB --> END
-    GENWEB --> END
+    GW -- "weak, no retries" --> INS[Insufficient evidence]
+    D --> O[Output guardrail]
+    P --> O
+    GENKB --> O
+    GENWEB --> O
+    O --> END([Response + trace])
+    B --> END
     INS --> END
 ```
 
 A typical trace looks like this:
 
 ```
+Input guardrail → PASSED
 Router → KB
-Private KB retrieval → 4 chunks
-KB evidence grade → GOOD
+Private KB retrieval → N chunks
+Reranker → kept top 3 chunks (scores: [...])
+KB answerability → ANSWERABLE
 Answer generation → PRIVATE KB
+Output guardrail → PASSED
 ```
 
 ---
@@ -62,8 +89,10 @@ Answer generation → PRIVATE KB
 |---|---|
 | API & web server | FastAPI, Uvicorn |
 | Agent orchestration | LangGraph (`StateGraph`) |
-| LLM | OpenAI `gpt-4o-mini` (configurable) |
-| Embeddings | OpenAI `text-embedding-3-small` (1536-dim) |
+| LLM | OpenAI `gpt-4o-mini` by default; Groq `openai/gpt-oss-120b` when `GROQ_API_KEY` is set |
+| Embeddings | OpenAI `text-embedding-3-small` by default; local `all-MiniLM-L6-v2` supported |
+| Reranker | `cross-encoder/ms-marco-MiniLM-L-6-v2` |
+| Evaluation | RAGAS, DeepEval, pytest |
 | Vector store | Pinecone Serverless (AWS `us-east-1`, cosine) |
 | Web search | Tavily |
 | Document parsing | PyPDF, python-docx, LangChain loaders |
@@ -91,6 +120,7 @@ Enterprice_RAG_Copilot/
 │   └── services/
 │       ├── ingestion.py      # File loading & chunking
 │       └── audit.py          # SQLite audit log
+├── evals/                    # Datasets, evaluation scripts and report
 ├── data/
 │   └── sample_kb/            # Sample IT handbook & service desk runbook
 ├── static/                   # CSS & JS for the chat UI
@@ -146,12 +176,12 @@ curl -X POST http://127.0.0.1:8080/api/chat \
 
 ```json
 {
-  "answer": "Based on the company's private knowledge base...",
+  "answer": "...",
   "source_used": "private_kb",
   "trace": [
     "Router → KB",
     "Private KB retrieval → 4 chunks",
-    "KB evidence grade → GOOD",
+    "KB answerability → ANSWERABLE",
     "Answer generation → PRIVATE KB"
   ],
   "citations": [{ "title": "company_it_handbook.md", "url": "", "type": "private_kb" }],
@@ -159,7 +189,7 @@ curl -X POST http://127.0.0.1:8080/api/chat \
 }
 ```
 
-`source_used` is one of `private_kb`, `web_search`, `direct` or `insufficient_evidence`.
+`source_used` is one of `private_kb`, `web_search`, `direct`, `personal_data`, `blocked` or `insufficient_evidence`.
 
 ### `POST /api/ingest`
 
@@ -183,15 +213,18 @@ Supported formats: **`.pdf`**, **`.docx`**, **`.md`**, **`.txt`**
 
 | Variable | Default | Description |
 |---|---|---|
-| `OPENAI_API_KEY` | — | **Required.** Used for the LLM and embeddings |
+| `OPENAI_API_KEY` | — | Used for OpenAI chat and embedding models |
+| `GROQ_API_KEY` | — | If set, Groq serves the chat model instead of OpenAI |
+| `GROQ_MODEL` | `openai/gpt-oss-120b` | Chat model used with Groq |
 | `PINECONE_API_KEY` | — | **Required.** Vector database |
 | `TAVILY_API_KEY` | — | **Required** for web fallback |
 | `ADMIN_API_KEY` | `change-me` | Secret for `/api/ingest`. **Change it before deploying** |
 | `OPENAI_MODEL` | `gpt-4o-mini` | Chat model for routing, grading and answering |
-| `EMBEDDING_MODEL` | `text-embedding-3-small` | Also supports `text-embedding-3-large` and `ada-002` |
+| `EMBEDDING_MODEL` | `text-embedding-3-small` | Also supports `text-embedding-3-large`, `ada-002` and local `all-MiniLM-L6-v2` models |
 | `PINECONE_INDEX_NAME` | `fde-it-support-rag` | Created automatically if missing |
 | `PINECONE_NAMESPACE` | `company-it-kb` | Namespace inside the index |
-| `TOP_K` | `4` | Number of chunks retrieved per query |
+| `RETRIEVE_K` | `10` | Chunks retrieved before reranking |
+| `RERANK_K` | `3` | Chunks kept after reranking |
 | `MAX_RETRIES` | `1` | Query-rewrite attempts before giving up |
 | `APP_NAME` | `Enterprise IT Support Agentic RAG Copilot` | Shown in the UI title |
 
@@ -207,7 +240,7 @@ Every chat request is recorded in `data/audit.db`:
 |---|---|
 | `created_at` | UTC timestamp |
 | `question` | The user's question |
-| `source_used` | `private_kb`, `web_search`, `direct` or `insufficient_evidence` |
+| `source_used` | `private_kb`, `web_search`, `direct`, `personal_data`, `blocked` or `insufficient_evidence` |
 | `trace_json` | The full agent trace as JSON |
 
 ```bash
